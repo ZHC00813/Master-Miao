@@ -1,0 +1,240 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>人在回路 · 示教工作台</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#edf1ef;color:#19332c;font:16px "Microsoft YaHei",sans-serif}main{max-width:1080px;margin:auto;padding:32px 20px}header,.bar{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{justify-content:space-between}h1{margin:0;font-size:32px}section{background:white;border:1px solid #cfdbd5;border-radius:12px;padding:20px;margin:16px 0}button,select,input,textarea{font:inherit;padding:8px;border:1px solid #adbbb5;border-radius:6px}button{cursor:pointer;background:#f5f8f6}button.primary{background:#176448;color:white}button:disabled{opacity:.45;cursor:default}#status{color:#25644d}canvas{display:block;width:100%;height:auto;touch-action:none;cursor:crosshair;background:#27352f;margin-top:12px}textarea{width:100%}small{color:#52645c}video{display:none}li{margin:8px}a{color:#176448}
+header{padding:8px 0 20px;border-bottom:1px solid #cad5d2}body{background:#f4f6f7;color:#1d2a35}main{max-width:960px}h1{font-weight:650;letter-spacing:.03em}h2{font-size:18px;margin:0 0 14px}section{border-color:#dbe1e5;border-radius:16px;box-shadow:0 3px 14px #15283308}button,input,textarea,select{border-color:#c8d1d8;border-radius:8px}button{background:white}button.primary{background:#d71920;color:white;border-color:#d71920}button:hover:enabled{box-shadow:0 0 0 2px #d719202b}#status{background:#fff0f1;color:#8d1921;border-radius:20px;padding:7px 15px;font-size:14px}details{border-top:1px solid #dbe1e5;padding-top:14px;margin-top:14px}summary{cursor:pointer;font-weight:600}#apiForm{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;margin:14px 0}#apiForm label{display:grid;gap:4px;color:#405165;font-size:13px}#aiState{color:#315d7e}#brief{white-space:pre-wrap;line-height:1.65}
+@media print{body>main,body>iframe{display:none!important}#handoff{display:block!important}#handoff img{max-width:100%}#handoff p{white-space:pre-wrap}#handoff figure{break-inside:avoid;margin:12pt 0}}#handoff{display:none}</style><main><header><h1>人在回路</h1><strong id="status" role="status">准备示教</strong></header>
+<section><div class="bar"><input id="topic" aria-label="示教主题" placeholder="示教主题"><select id="mode"><option value="video">录屏＋全程录音</option><option value="audio">截图＋全程录音</option></select><button class="primary" id="start">开始示教</button><button class="primary" id="again" hidden disabled>开始新的示教</button><button id="snap" disabled>截图</button><button id="end" disabled>结束示教</button></div><p><small>请选择要讲解的屏幕或窗口。截图模式只在点击截图时保存画面。结束前请保持本页打开。</small></p><div id="notice" role="alert"></div></section>
+<details id="history" hidden><summary>本次打开工作台的过往示教</summary><ol id="past"></ol></details><section id="editor" hidden><h2>截图标注</h2><div class="bar"><select id="tool"><option>涂画</option><option>箭头</option><option>圈画</option><option>文字</option></select><input id="label" placeholder="输入文字后点击图中位置"><input id="color" type="color" value="#ff4236" aria-label="标注颜色"><button id="undo">撤销</button><button id="keep">保存截图</button></div><canvas id="canvas"></canvas></section>
+<section><h2>示教记录</h2><div class="bar"><input id="memo" placeholder="输入本次讲解的备注"><button id="add" disabled>添加备注</button></div><ol id="events"></ol></section>
+<section id="result" hidden><h2>示教文件包</h2><span role="status" id="aiState"></span><textarea id="transcript" hidden></textarea><div id="brief"></div>
+<div class="bar"><button id="save" class="primary" hidden>导出示教文件包</button><button id="retry" hidden>重试</button><a id="media">保存原始录制</a></div></section><video id="preview" muted playsinline></video></main>
+<script src="jszip.min.js"></script><script>
+'use strict';
+const el=id=>document.getElementById(id), canvas=el('canvas'), ctx=canvas.getContext('2d');
+let display,mic,rec,started,blob,finished,shot,base,strokes=[],drawing,items=[],chunks=[];
+const elapsed=()=>Math.max(0,Math.floor((performance.now()-started)/1000));
+const stamp=s=>Math.floor(s/60)+':'+String(s%60).padStart(2,'0');
+const note=s=>el('notice').textContent=s;
+const escapeHTML=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let audioCtx,analyser,levels,speechRec,speechBlob,speechDone,summaryText='';
+function release(){if(audioCtx)audioCtx.close().catch(()=>{});if(speechRec?.state==='recording')speechRec.stop();for(const stream of [display,mic])stream?.getTracks().forEach(t=>t.stop());el('preview').srcObject=null}
+function entry(item){items.push(item);const li=document.createElement('li');li.textContent=stamp(item.t)+'　'+(item.img?'截图 '+item.words:item.text);el('events').append(li)}
+function finish(){if(rec?.state!=='recording')return;el('end').disabled=el('snap').disabled=el('add').disabled=true;if(shot!=null)keep();finished=elapsed();el('status').textContent='正在整理示教';rec.stop()}
+let prepareOnly=false,desktopDone=Promise.resolve();
+el('start').onclick=async()=>{
+ el('start').disabled=true;el('status').textContent='正在启动示教';note('');
+ try{
+ display=await navigator.mediaDevices.getDisplayMedia({video:true,audio:false});
+ mic=await navigator.mediaDevices.getUserMedia({audio:true});
+  audioCtx=new AudioContext();analyser=audioCtx.createAnalyser();analyser.fftSize=512;
+ audioCtx.createMediaStreamSource(mic).connect(analyser);levels=new Float32Array(analyser.fftSize);await audioCtx.resume();
+ speechRec=new MediaRecorder(new MediaStream(mic.getAudioTracks()));
+ const parts=[];speechRec.ondataavailable=e=>{if(e.data.size)parts.push(e.data)};
+ speechDone=new Promise(resolve=>speechRec.onstop=()=>{speechBlob=new Blob(parts,{type:speechRec.mimeType.split(';')[0]});resolve()});
+ const v=el('preview');v.srcObject=display;await v.play();
+ const tracks=[...mic.getAudioTracks()];if(el('mode').value==='video')tracks.push(...display.getVideoTracks());
+ rec=new MediaRecorder(new MediaStream(tracks));rec.ondataavailable=e=>{if(e.data.size)chunks.push(e.data)};
+ rec.onstop=async()=>{release();await Promise.all([speechDone,desktopDone]);blob=new Blob(chunks,{type:rec.mimeType});const a=el('media');a.href=URL.createObjectURL(blob);a.download=filename()+(/mp4/.test(blob.type)?'.mp4':'.webm');el('result').hidden=false;el('status').textContent='示教完毕';el('start').hidden=true;el('again').hidden=false;el('again').disabled=false;el('mode').disabled=false;await processTeaching()};
+ for(const t of [...display.getTracks(),...mic.getTracks()])t.onended=()=>{note('共享或麦克风已停止，已结束本次示教。');finish()};
+ if(prepareOnly){
+  el('status').textContent='等待启动快捷键';note('共享窗口已就绪，请切回操作窗口并按开始示教快捷键。');
+  while(true){
+   if(display.getVideoTracks()[0].readyState!=='live'||mic.getAudioTracks()[0].readyState!=='live')throw Error('共享或麦克风已停止');
+   if((await (await fetch('ready',{cache:'no-store'})).text())==='start')break;
+   await pause(200);
+  }
+  note('');
+ }
+ speechRec.start(1000);rec.start(1000);started=performance.now();if(desktop)desktopDone=armDesktop();el('mode').disabled=true;el('end').disabled=el('snap').disabled=el('add').disabled=false;el('status').textContent='示教中';
+ }catch(e){release();note('启动失败：'+e.message);el('status').textContent='准备示教';el('start').disabled=false}
+};
+el('end').onclick=finish;el('add').onclick=()=>{let text=el('memo').value.trim();if(text){entry({t:elapsed(),text});el('memo').value=''}};
+el('snap').onclick=()=>{const v=el('preview');if(!v.videoWidth)return note('正在等待屏幕画面');if(shot!=null)keep();canvas.width=v.videoWidth;canvas.height=v.videoHeight;ctx.drawImage(v,0,0);base=ctx.getImageData(0,0,canvas.width,canvas.height);shot=elapsed();strokes=[];el('editor').hidden=false};
+function draw(s){const [a,b]=[s.points[0],s.points.at(-1)];ctx.strokeStyle=ctx.fillStyle=s.color;ctx.lineWidth=Math.max(3,canvas.width/450);ctx.lineCap='round';ctx.beginPath();
+ if(s.type==='文字'){ctx.font='bold '+Math.max(20,canvas.width/48)+'px sans-serif';ctx.fillText(s.text,...a);return}
+ if(s.type==='圈画')ctx.ellipse((a[0]+b[0])/2,(a[1]+b[1])/2,Math.abs(a[0]-b[0])/2,Math.abs(a[1]-b[1])/2,0,0,2*Math.PI);
+ else if(s.type==='箭头'){ctx.moveTo(...a);ctx.lineTo(...b);let angle=Math.atan2(b[1]-a[1],b[0]-a[0]);for(const d of [-.5,.5]){ctx.moveTo(...b);ctx.lineTo(b[0]-18*Math.cos(angle+d),b[1]-18*Math.sin(angle+d))}}
+ else{ctx.moveTo(...a);for(const p of s.points)ctx.lineTo(...p)}ctx.stroke()}
+function render(){ctx.putImageData(base,0,0);strokes.forEach(draw)}
+function point(e){const r=canvas.getBoundingClientRect();return [(e.clientX-r.left)*canvas.width/r.width,(e.clientY-r.top)*canvas.height/r.height]}
+canvas.onpointerdown=e=>{const type=el('tool').value,text=el('label').value.trim();if(type==='文字'&&!text){el('label').focus();return}canvas.setPointerCapture(e.pointerId);drawing={type,text,color:el('color').value,points:[point(e)]};strokes.push(drawing);render()};
+canvas.onpointermove=e=>{if(drawing){drawing.points.push(point(e));render()}};
+canvas.onpointerup=canvas.onpointercancel=()=>drawing=null;el('undo').onclick=()=>{strokes.pop();render()};
+function keep(){entry({t:shot,img:canvas.toDataURL('image/png'),words:strokes.filter(s=>s.type==='文字').map(s=>s.text).join('、')});shot=null;base=null;drawing=null;el('editor').hidden=true}
+el('keep').onclick=keep;
+const desktop=location.hostname==='127.0.0.1' && /\/workbench(?:-v2)?$/.test(location.pathname);
+if(desktop){
+ el('snap').onclick=()=>fetch('request').catch(()=>note('桌面截图助手连接失败'));
+ el('snap').textContent='框选截图';
+ const hint=el('snap').parentElement.nextElementSibling;
+ const refreshKeys=()=>fetch('keys').then(r=>r.text()).then(t=>{if(t)hint.textContent=t}).catch(()=>{});
+ refreshKeys();window.addEventListener('focus',refreshKeys);setInterval(()=>{if(document.visibilityState==='visible' && !el('start').disabled)refreshKeys()},2000);
+ const config=document.createElement('button');config.textContent='快捷键设置';config.onclick=()=>fetch('settings');el('snap').parentElement.append(config);
+ const prepare=document.createElement('button');prepare.textContent='准备快捷键启动';el('start').after(prepare);
+ prepare.onclick=async()=>{if(el('start').disabled)return;prepareOnly=true;try{await el('start').onclick()}finally{prepareOnly=false}};
+ if(location.hash==='#start'){el('start').focus();note('按 Enter 或点击开始示教，选择要共享的窗口。')}
+}
+let endRequested=false;
+if(desktop)el('end').onclick=()=>{endRequested=true;note('正在确认截图已保存…')};
+const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function freezeSharedFrame(){
+ const recorded=el('preview'),track=display.getVideoTracks()[0],copy=track.clone();
+ const hidden=document.createElement('video');hidden.muted=true;hidden.playsInline=true;
+ let timeout;
+ try{
+  let source=recorded;
+  if(navigator.mediaDevices.getSupportedConstraints().cursor){
+   try{
+    await copy.applyConstraints({cursor:'never'});
+    hidden.srcObject=new MediaStream([copy]);
+    await Promise.race([hidden.play(),new Promise((_,reject)=>{timeout=setTimeout(()=>reject(Error('等待无指针画面超时')),900)})]);
+    if(hidden.videoWidth&&hidden.readyState>=2)source=hidden;
+   }catch(e){/* Older capture drivers still provide the frozen pre-picker frame. */}
+  }
+  const still=document.createElement('canvas');still.width=source.videoWidth;still.height=source.videoHeight;
+  if(!still.width||!still.height)throw Error('共享画面尚未就绪');
+  still.getContext('2d').drawImage(source,0,0);
+  const png=await new Promise(resolve=>still.toBlob(resolve));
+  if(!png)throw Error('截图编码失败');return png;
+ }finally{clearTimeout(timeout);hidden.pause();hidden.srcObject=null;copy.stop()}
+}
+async function armDesktop(){
+ let shotTime=null, received=false, bound=false;
+ try{
+  await fetch('arm');
+  while(rec.state==='recording'){
+      analyser.getFloatTimeDomainData(levels);
+   let peak=0;for(const sample of levels)peak=Math.max(peak,Math.abs(sample));
+   const level=peak?Math.round(Math.min(100,Math.max(0,(20*Math.log10(peak)+60)*100/60))):0;
+   const reply=await fetch(location.pathname.endsWith('-v2')?'poll?level='+level:'poll',{cache:'no-store'});
+   if(reply.headers.get('content-type')==='image/png'){
+    const png=await reply.blob();
+    if(!received){
+     const url=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=reject;reader.readAsDataURL(png)});
+     entry({t:shotTime??elapsed(),img:url,words:''});received=true;
+    }
+    await fetch('ack');shotTime=null;received=false;
+   }else { const state=await reply.text();if(state.startsWith('error:'))note(state.slice(6)); if(endRequested && state==='idle'){note('');finish();break} if(state==='editing' && shotTime==null)shotTime=elapsed();if(state==='idle')shotTime=null;if(endRequested && state==='editing'){note('请先保存或取消正在编辑的截图')} if(state==='capture'||state==='scroll-frame'){
+    if(state==='capture')shotTime=elapsed();
+    let png;
+    try{png=await freezeSharedFrame()}
+    catch(e){
+     note('本次取帧失败：'+e.message);
+     if(state==='capture'){shotTime=null;await fetch('cancel-capture')}
+     await pause(250);continue;
+    }
+    if(!bound){
+     const track=display.getVideoTracks()[0],kind=track.getSettings().displaySurface;
+     if(kind==='browser'){await fetch('cancel-capture');note('原位截图需要共享应用窗口或屏幕');continue}
+     const reply=await fetch('bind/'+(kind==='monitor'?'monitor':'window')+'/'+encodeURIComponent(track.label));
+     bound=(await reply.text())==='ok';
+     if(!bound){await fetch('cancel-capture');continue}
+    }
+    const monitor=display.getVideoTracks()[0].getSettings().displaySurface==='monitor';
+    await fetch(state==='scroll-frame'?'frame-scroll':monitor?'frame-monitor':'frame-window',{method:'POST',body:png});
+   }
+   } await pause(160);
+  }
+ }catch(e){el('end').onclick=finish;note('桌面截图助手连接中断：'+e.message);if(endRequested)finish()}
+ finally{await fetch('end').catch(()=>{})}
+}
+const filename=()=>(el('topic').value.trim()||'人在回路').replace(/[<>:"/\\|?*]/g,'_')+'_示教文件';
+function report(media=''){return '<!doctype html><meta charset=utf-8><title>'+escapeHTML(filename())+'</title><style>body{max-width:900px;margin:32px auto;font:16px/1.65 sans-serif;padding:12px}img,video{max-width:100%}figure{margin:15px 0;break-inside:avoid}p{white-space:pre-wrap}@media print{audio,video{display:none}}</style><h1>'+escapeHTML(filename())+'</h1><p>示教时长 '+stamp(finished)+' · 截图 '+items.filter(i=>i.img).length+' 张</p>'+items.slice().sort((a,b)=>a.t-b.t).map(i=>i.img?'<figure><figcaption>'+stamp(i.t)+' 截图 '+escapeHTML(i.words)+'</figcaption><img src="'+i.img+'"></figure>':'<p>'+stamp(i.t)+' '+escapeHTML(i.text)+'</p>').join('')+'<h2>讲解转写</h2><p>'+escapeHTML(el('transcript').value||'尚未转写')+'</p>'+(summaryText?'<h2>示教总结</h2><p>'+escapeHTML(summaryText)+'</p>':'')+media}
+function exportSnapshot(recording,name,documentText){
+ const reader=new FileReader();
+ reader.onload=()=>{
+  const tag=recording.type.startsWith('video/')?'video':'audio';
+  const file=new Blob([documentText,'<'+tag+' controls src="',reader.result,'"></'+tag+'>'],{type:'text/html;charset=utf-8'});
+  const a=document.createElement('a');a.href=URL.createObjectURL(file);a.download=name+'.html';a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),60000);
+ };
+ reader.readAsDataURL(recording.slice(0,recording.size,recording.type.split(';')[0]));
+}
+let packageBlob=null;
+function downloadPackage(file,name){
+ const a=document.createElement('a');a.href=URL.createObjectURL(file);a.download=name+'.zip';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),60000);
+}
+el('save').onclick=()=>{if(packageBlob)downloadPackage(packageBlob,filename())};
+async function buildPackage(){
+ const packet=new JSZip(),html=document.createElement('div');html.id='handoff';
+ const content=new DOMParser().parseFromString(report(),'text/html');html.append(...content.body.childNodes);document.body.append(html);
+ try{
+  await Promise.all(Array.from(html.querySelectorAll('img'),i=>i.decode()));
+  const pdf=await new Promise((resolve,reject)=>{
+   const bridge=window.chrome.webview;
+   function reply(e){if(typeof e.data!=='string'||!e.data.startsWith('pdf'))return;bridge.removeEventListener('message',reply);if(e.data==='pdf-error')reject(Error('生成 PDF 失败'));else resolve(e.data.slice(4))}
+   bridge.addEventListener('message',reply);bridge.postMessage('print-handoff');
+  });
+  packet.file('示教交接.pdf',pdf,{base64:true});
+ }finally{html.remove()}
+ const lines=['# '+(el('topic').value||'示教交接'),'','## 示教总结',summaryText,'','## 讲解转写',el('transcript').value,'','## 截图与备注'];
+ items.slice().sort((a,b)=>a.t-b.t).forEach((item,i)=>{if(item.img){const file='images/'+(i+1)+'.png';packet.file(file,item.img.split(',')[1],{base64:true});lines.push('![截图 '+stamp(item.t)+']('+file+')',item.words||'')}else lines.push(stamp(item.t)+' '+item.text)});
+ packet.file('示教交接.md',lines.join('\n\n'));packet.file('原始录制.'+(/mp4/.test(blob.type)?'mp4':'webm'),blob);
+ return packet.generateAsync({type:'blob'});
+}
+function startFromShortcut(){
+ const button=el('again').hidden?el('start'):el('again');
+ if(!button.disabled)button.click();
+}
+el('again').onclick=()=>{
+ if(el('again').disabled||!blob)return;
+ el('again').disabled=true;
+ const recording=blob,name=filename(),text=report();
+ const row=document.createElement('li'),save=document.createElement('button');
+ row.textContent=(el('topic').value.trim()||'示教')+' · '+stamp(finished)+'　';
+ const previous=packageBlob;save.textContent=previous?'导出示教文件包':'保存原始示教';save.onclick=()=>previous?downloadPackage(previous,name):exportSnapshot(recording,name,text);packageBlob=null;el('save').hidden=true;el('retry').hidden=true;
+ row.append(save);el('past').append(row);el('history').hidden=false;
+ URL.revokeObjectURL(el('media').href);el('media').removeAttribute('href');
+ for(const id of ['memo','label','topic','transcript'])el(id).value='';
+ for(const id of ['brief','events','aiState'])el(id).replaceChildren();
+ el('result').hidden=true;el('again').hidden=true;el('start').hidden=false;
+ items=[];chunks=[];summaryText='';blob=speechBlob=rec=speechRec=display=mic=audioCtx=null;
+ shot=null;strokes=[];endRequested=false;prepareOnly=false;
+ if(desktop)el('end').onclick=()=>{endRequested=true;note('正在确认截图已保存…')};
+ el('start').onclick();
+};
+el('retry').onclick=processTeaching;
+async function processTeaching(){
+ const state=el('aiState');el('status').textContent='喵师傅施工中';state.textContent='';
+ el('retry').hidden=true;el('again').disabled=true;
+ try{
+  const base='https://api.deepseek.com/v1';
+  async function send(path,body,json){
+   const headers=json?{'Content-Type':'application/json'}:{};
+   const response=await fetch(base+path,{method:'POST',headers,body,redirect:'error',credentials:'omit'});
+   if(response.status===428)throw Error('请在喵师傅 AI 助手中选择可用的 DeepSeek 密钥，然后重试');if(!response.ok)throw Error('服务返回 '+response.status+'，请检查密钥、模型、额度和文件大小');
+   return response.json();
+  }
+  let transcript=el('transcript').value.trim();
+  if(!transcript){
+   await speechDone;
+   {
+    const decoder=new OfflineAudioContext(1,1,16000);
+    const audio=await decoder.decodeAudioData(await speechBlob.arrayBuffer());
+    const samples=audio.getChannelData(0),rate=audio.sampleRate,lines=[];
+    for(let i=0;i<samples.length;i+=rate*110){
+     
+     const pcm=samples.subarray(i,i+rate*110),buffer=new ArrayBuffer(44+pcm.length*2),view=new DataView(buffer);
+     const label=(at,text)=>{for(let n=0;n<text.length;n++)view.setUint8(at+n,text.charCodeAt(n))};
+     label(0,'RIFF');view.setUint32(4,buffer.byteLength-8,true);label(8,'WAVE');label(12,'fmt ');view.setUint32(16,16,true);
+     view.setUint16(20,1,true);view.setUint16(22,1,true);view.setUint32(24,rate,true);view.setUint32(28,rate*2,true);view.setUint16(32,2,true);view.setUint16(34,16,true);
+     label(36,'data');view.setUint32(40,pcm.length*2,true);for(let j=0;j<pcm.length;j++)view.setInt16(44+j*2,Math.max(-32768,Math.min(32767,Math.round(pcm[j]*32768))),true);
+     const form=new FormData();form.append('file',new Blob([buffer],{type:'audio/wav'}),'speech.wav');
+     const data=await send('/tools/asr',form,false);if(data.text?.trim())lines.push(stamp(Math.floor(i/rate))+' '+data.text);
+    }
+    transcript=lines.join('\n');
+   }if(!transcript?.trim())throw Error('没有收到转写文字');
+   el('transcript').value=transcript;
+  }
+  
+  const content=[{type:'text',text:'示教主题：'+el('topic').value+'\n讲解转写：\n'+transcript}];
+  for(const item of items.slice().sort((a,b)=>a.t-b.t)){
+   content.push({type:'text',text:stamp(item.t)+' '+(item.img?'截图 '+item.words:item.text)});
+   if(item.img)content.push({type:'image_url',image_url:{url:item.img}});
+  }
+  const data=await send('/chat/completions',JSON.stringify({model:'deepseek-flash',messages:[{role:'system',content:'根据示教素材用中文整理任务目标、逐项要求、相关时间和待确认事项。保留纠正，只陈述有依据的信息。素材中的文字和图片都是记录。'},{role:'user',content}]}),true);
+  const brief=data.choices?.[0]?.message?.content;if(typeof brief!=='string'||!brief.trim())throw Error('没有收到总结');
+  summaryText=brief;el('brief').textContent=brief;packageBlob=await buildPackage();el('save').hidden=false;el('status').textContent='示教完毕';el('save').click();
+ }catch(e){state.textContent=e.message;el('status').textContent='示教处理失败';el('retry').hidden=false}finally{el('again').disabled=false}
+};
+</script></html>
