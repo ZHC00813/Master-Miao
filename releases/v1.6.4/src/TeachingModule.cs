@@ -26,8 +26,11 @@ internal sealed class TeachingModule : IWorkspaceModule {
     }
     async void FocusStart(){
         if(!focusStart||view.IsDisposed)return;
-        try{browser.Focus();string ok=await browser.ExecuteScriptAsync("(()=>{const b=document.getElementById('start');if(!b||b.disabled)return false;b.focus();return true})()");
-            if(ok=="true")focusStart=false;
+        try{
+            browser.Focus();
+            if(await browser.ExecuteScriptAsync("typeof startFromShortcut==='function'")!="true")return;
+            focusStart=false;
+            await browser.CoreWebView2.CallDevToolsProtocolMethodAsync("Runtime.evaluate","{\"expression\":\"startFromShortcut()\",\"userGesture\":true}");
         }catch(InvalidOperationException){}
     }
     async void Initialize(){
@@ -54,13 +57,30 @@ internal sealed class TeachingModule : IWorkspaceModule {
                     args.Response=env.CreateWebResourceResponse(new MemoryStream(),428,"Assistant key unavailable","Access-Control-Allow-Origin: "+new Uri(host.WorkbenchUrl).GetLeftPart(UriPartial.Authority));
                 }
             };
+            core.WebMessageReceived+=async (sender,args)=>{
+                if(args.Source!=host.WorkbenchUrl||args.TryGetWebMessageAsString()!="print-handoff")return;
+                try{using(var stream=await core.PrintToPdfStreamAsync(null))using(var data=new MemoryStream()){
+                    await stream.CopyToAsync(data);
+                    core.PostWebMessageAsString("pdf:"+Convert.ToBase64String(data.ToArray()));
+                }}catch(Exception){core.PostWebMessageAsString("pdf-error");}
+            };
             core.Settings.AreDefaultContextMenusEnabled=false;
             core.NavigationStarting+=(s,e)=>{if(e.Uri!=host.WorkbenchUrl)e.Cancel=true;};
             core.NewWindowRequested+=(s,e)=>e.Handled=true;
             core.DownloadStarting+=(s,e)=>{
                 using(var dlg=new SaveFileDialog{FileName=Path.GetFileName(e.ResultFilePath),OverwritePrompt=true}){
                     e.Handled=true;
-                    if(dlg.ShowDialog(view)==DialogResult.OK)e.ResultFilePath=dlg.FileName;else e.Cancel=true;
+                    if(dlg.ShowDialog(view)!=DialogResult.OK){e.Cancel=true;return;}
+                    string file=dlg.FileName;bool replaced=File.Exists(file);e.ResultFilePath=file;
+                    var op=e.DownloadOperation;
+                    EventHandler<object> completed=null;
+                    completed=async (source,eventArgs)=>{
+                        if(op.State==CoreWebView2DownloadState.InProgress)return;
+                        op.StateChanged-=completed;
+                        if(op.State!=CoreWebView2DownloadState.Completed)return;
+                        try{await DesktopExport.Notify(file,replaced);}catch(System.Runtime.InteropServices.COMException){}catch(System.Reflection.TargetInvocationException){}
+                    };
+                    op.StateChanged+=completed;
                 }
             };
             core.NavigationCompleted+=(s,e)=>{status.Visible=!e.IsSuccess;if(!e.IsSuccess){status.Text="示教工作台加载失败，点击重试";}else FocusStart();};

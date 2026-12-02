@@ -14,7 +14,7 @@ if(args.Length>0){
 return Run();
 }catch(Exception e){if(args.Length>0)Console.Error.WriteLine(e.GetBaseException().ToString());else MessageBox.Show(e.GetBaseException().Message,"喵师傅启动失败");return 1;}}
 [MethodImpl(MethodImplOptions.NoInlining)]static int Run(){
-Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
+Desktop.EnableCaptureDpi();Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
 var assembly=typeof(ModuleRegistry).Assembly;
 foreach(string name in new[]{"AppPaths","UserSettingsStore"}){var type=assembly.GetType("SWBodyOrganizer."+name,true);type.GetMethod(name=="AppPaths"?"Ensure":"Load",BindingFlags.Public|BindingFlags.NonPublic|BindingFlags.Static).Invoke(null,null);}
 var registry=new ModuleRegistry();foreach(var item in ModuleRegistry.BuiltIn().CreateModules()){var module=item;registry.Register(()=>new StyledModule(module));}registry.Register(()=>new StyledModule(new PcbModule()));registry.Register(()=>new StyledModule(new WeldModule()));var teaching=new Desktop();registry.Register(()=>new StyledModule(new TeachingModule(teaching)));var shell=new WorkspaceShell(registry);teaching.WorkbenchRequested+=(start)=>{if(shell.WindowState==FormWindowState.Minimized)shell.WindowState=FormWindowState.Normal;shell.Show();shell.Activate();shell.ActivateModule("teaching");};shell.Shown+=(s,e)=>teaching.Initialize();shell.FormClosed+=(s,e)=>teaching.Dispose();shell.Text="喵师傅 Master Miao · V1.6.4";Application.Run(shell);return 0;

@@ -23,7 +23,88 @@ class Desktop : Form {
     TcpListener server;
     readonly string token=Guid.NewGuid().ToString("N");
     volatile bool requested, armed;
-    Rectangle target;
+    IntPtr sharedWindow; string sharedScreen;
+    string captureError;
+    [DllImport("user32")] static extern bool IsWindow(IntPtr h);
+    [DllImport("user32")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32")] static extern IntPtr WindowFromPoint(Point p);
+    [DllImport("user32")] static extern IntPtr GetAncestor(IntPtr h,uint kind);
+    [DllImport("user32")] static extern bool GetWindowRect(IntPtr h,out RECT r);
+    [DllImport("user32")] static extern bool GetClientRect(IntPtr h,out RECT r);
+    [DllImport("user32")] static extern bool ClientToScreen(IntPtr h,ref Point p);
+    [DllImport("user32")] static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32")] static extern bool IsIconic(IntPtr h);
+    [DllImport("user32")] static extern bool ShowWindow(IntPtr h,int cmd);
+    [DllImport("user32",CharSet=CharSet.Unicode)] static extern IntPtr FindWindow(string cls,string title);
+    public static void EnableCaptureDpi(){try{SetProcessDpiAwarenessContext(new IntPtr(-4));}catch(EntryPointNotFoundException){SetProcessDPIAware();}}
+    [DllImport("user32")] static extern bool SetProcessDpiAwarenessContext(IntPtr context);
+    static Rectangle Rect(RECT r){return Rectangle.FromLTRB(r.L,r.T,r.R,r.B);}
+    bool BindSurface(bool monitor,string label){
+        if(monitor && Screen.AllScreens.Length==1){sharedScreen=Screen.PrimaryScreen.DeviceName;return true;}
+        if(!monitor && label.Length>0){
+            IntPtr h=FindWindow(null,label);
+            if(h!=IntPtr.Zero && IsWindowVisible(h)){sharedWindow=h;return true;}
+        }
+        // Some capture providers expose an opaque label. Bind once on the actual desktop.
+        using(var picker=new Form())
+        using(var outline=new CaptureOutline())
+        using(var timer=new System.Windows.Forms.Timer{Interval=60}){
+            picker.AutoScaleMode=AutoScaleMode.None;picker.FormBorderStyle=FormBorderStyle.None;picker.StartPosition=FormStartPosition.Manual;
+            picker.Bounds=SystemInformation.VirtualScreen;picker.TopMost=true;picker.ShowInTaskbar=false;picker.BackColor=Color.Black;
+            picker.Opacity=1.0/255;picker.Cursor=Cursors.Default;picker.KeyPreview=true;
+            outline.FormBorderStyle=FormBorderStyle.None;outline.ShowInTaskbar=false;outline.StartPosition=FormStartPosition.Manual;
+            outline.BackColor=Color.DodgerBlue;outline.TopMost=true;
+            IntPtr chosen=IntPtr.Zero;Screen monitorChoice=null;
+            Action locate=()=>{
+                Point pt=Cursor.Position;Rectangle box=Rectangle.Empty;chosen=IntPtr.Zero;monitorChoice=Screen.FromPoint(pt);
+                if(monitor)box=monitorChoice.Bounds;
+                else EnumWindows((h,arg)=>{
+                    if(h==picker.Handle||h==outline.Handle||!IsWindowVisible(h)||IsIconic(h))return true;
+                    RECT r;if(DwmGetWindowAttribute(h,9,out r,16)!=0)return true;
+                    var bounds=Rect(r);if(!bounds.Contains(pt)||bounds.Width<80||bounds.Height<60)return true;
+                    chosen=h;box=bounds;return false;
+                },IntPtr.Zero);
+                if(box.IsEmpty){outline.Hide();return;}
+                if(!outline.Visible||outline.Bounds!=box){
+                    outline.Bounds=box;var region=new Region(new Rectangle(Point.Empty,box.Size));
+                    region.Exclude(new Rectangle(2,2,box.Width-4,box.Height-4));var old=outline.Region;outline.Region=region;if(old!=null)old.Dispose();
+                    if(!outline.Visible)outline.Show(picker);
+                }
+            };
+            timer.Tick+=(s,e)=>locate();
+            picker.Shown+=(s,e)=>{locate();timer.Start();};
+            picker.MouseUp+=(s,e)=>{locate();if(monitor||chosen!=IntPtr.Zero)picker.DialogResult=DialogResult.OK;};
+            picker.KeyDown+=(s,e)=>{if(e.KeyCode==Keys.Escape)picker.DialogResult=DialogResult.Cancel;};
+            if(picker.ShowDialog()!=DialogResult.OK)return false;
+            if(monitor)sharedScreen=monitorChoice.DeviceName;else sharedWindow=chosen;
+            return true;
+        }
+    }
+    sealed class CaptureOutline : Form {
+        protected override bool ShowWithoutActivation {get{return true;}}
+        protected override CreateParams CreateParams {get{var p=base.CreateParams;p.ExStyle|=0x08000000;return p;}}
+        protected override void WndProc(ref Message msg){
+            if(msg.Msg==0x84){msg.Result=new IntPtr(-1);return;}
+            base.WndProc(ref msg);
+        }
+    }
+    delegate bool EnumProc(IntPtr h,IntPtr arg);
+    [DllImport("user32")] static extern bool EnumWindows(EnumProc callback,IntPtr arg);
+    Rectangle CaptureBounds(bool monitor,Bitmap frame){
+        if(monitor){foreach(var screen in Screen.AllScreens)if(screen.DeviceName==sharedScreen)return screen.Bounds;return Rectangle.Empty;}
+        if(!IsWindow(sharedWindow))return Rectangle.Empty;
+        if(IsIconic(sharedWindow))ShowWindow(sharedWindow,9);
+        SetForegroundWindow(sharedWindow);
+        var candidates=new List<Rectangle>();RECT r;
+        if(DwmGetWindowAttribute(sharedWindow,9,out r,16)==0)candidates.Add(Rect(r));
+        if(GetWindowRect(sharedWindow,out r))candidates.Add(Rect(r));
+        if(GetClientRect(sharedWindow,out r)){var p=Point.Empty;ClientToScreen(sharedWindow,ref p);candidates.Add(new Rectangle(p,new Size(r.R,r.B)));}
+        Rectangle best=Rectangle.Empty;double error=double.MaxValue;
+        foreach(var box in candidates){if(box.Width<=0||box.Height<=0)continue;
+            double diff=Math.Abs(Math.Log(((double)box.Width/box.Height)/((double)frame.Width/frame.Height)));
+            if(diff<error){error=diff;best=box;}}
+        return error<.025?best:Rectangle.Empty;
+    }
     byte[] result;
     Editor editor;
     Meter meter;
@@ -77,7 +158,15 @@ class Desktop : Form {
     public void Settings(){Initialize();Show();WindowState=FormWindowState.Normal;Activate();}
     public void Initialize(){
         // Register against the persistent handle, even before settings are first shown.
-        for(int slot=0;slot<2;slot++)if(ids[slot]==0)ApplyKey(slot,ReadKey(slot),false);
+        for(int slot=0;slot<2;slot++)if(ids[slot]==0){
+            Keys preferred=ReadKey(slot);ApplyKey(slot,preferred,false);
+            if(ids[slot]!=0)continue;
+            foreach(Keys extra in new[]{Keys.Control|Keys.Shift,Keys.Control|Keys.Alt|Keys.Shift}){
+                ApplyKey(slot,extra|(preferred&Keys.KeyCode),false);
+                if(ids[slot]!=0){notices[slot]+="（原组合不可用，本次临时使用）";break;}
+            }
+            feedback.Text=string.Join(Environment.NewLine,notices);
+        }
     }
     protected override void OnFormClosing(FormClosingEventArgs e){if(e.CloseReason==CloseReason.UserClosing){e.Cancel=true;Hide();}base.OnFormClosing(e);}
     bool CaptureBinding(Keys keys){
@@ -124,16 +213,11 @@ class Desktop : Form {
     public string WorkbenchUrl {get{return "http://127.0.0.1:"+port+"/"+token+"/workbench-v2";}}
     public bool TeachingActive {get{return armed;}}
     public void OpenWorkbench(bool start){if(WorkbenchRequested!=null)WorkbenchRequested(start);}
-    void Request(){
-        if(!armed||editor!=null||requested||result!=null)return;
-        var h=GetForegroundWindow(); RECT r;
-        target=DwmGetWindowAttribute(h,9,out r,16)==0?Rectangle.FromLTRB(r.L,r.T,r.R,r.B):Screen.FromHandle(h).Bounds;
-        requested=true;
-    }
+    void Request(){if(armed && !requested && editor==null && result==null)requested=true;}
     protected override void WndProc(ref Message m){if(m.Msg==0x312){int id=m.WParam.ToInt32();if(captureSlot>=0&&(id==ids[0]||id==ids[1]))CaptureBinding(bindings[id==ids[0]?0:1]);else if(id==ids[1])Request();else if(id==ids[0]&&!armed&&(DateTime.UtcNow-lastLaunch).TotalSeconds>2){lastLaunch=DateTime.UtcNow;if((DateTime.UtcNow-readyHeartbeat).TotalSeconds<10)startPending=true;else OpenWorkbench(true);}}base.WndProc(ref m);}
     void Listen(){
         while(true){TcpClient c;try{c=server.AcceptTcpClient();}catch(SocketException){return;}
-            using(c){try{c.ReceiveTimeout=8000;c.SendTimeout=8000;Serve(c.GetStream());}catch(IOException){}catch(ObjectDisposedException){}}
+            ThreadPool.QueueUserWorkItem(client=>{using(var connection=(TcpClient)client){try{connection.ReceiveTimeout=8000;connection.SendTimeout=8000;Serve(connection.GetStream());}catch(IOException){}catch(ObjectDisposedException){}catch(InvalidOperationException){}}},c);
         }
     }
     void Serve(NetworkStream net){
@@ -145,22 +229,31 @@ class Desktop : Form {
         if(len<0||len>64000000)return;
         string action=req[1].Substring(token.Length+2);byte[] body=new byte[0];string type="text/plain";
         if(req[0]!="OPTIONS"){
+            if(action=="jszip.min.js"){body=File.ReadAllBytes(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"jszip.min.js"));type="application/javascript";}
             if(action=="workbench-v2"){body=File.ReadAllBytes(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"开始示教.html"));type="text/html; charset=utf-8";}
             if(action=="keys")Invoke((Action)(()=>body=Encoding.UTF8.GetBytes("开始示教："+Describe(0)+"　｜　截图："+Describe(1))));
             if(action=="settings")Invoke((Action)Settings);
             if(action=="ready")Invoke((Action)(()=>{readyHeartbeat=DateTime.UtcNow;body=Encoding.ASCII.GetBytes(startPending?"start":"wait");if(startPending){startPending=false;readyHeartbeat=DateTime.MinValue;}}));
+            if(action.StartsWith("bind/")){
+                var parts=action.Split(new[]{'/'},3);bool ok=false;
+                if(parts.Length==3)Invoke((Action)(()=>ok=BindSurface(parts[1]=="monitor",Uri.UnescapeDataString(parts[2]))));
+                body=Encoding.ASCII.GetBytes(ok?"ok":"cancel");
+            }
             if(action=="arm"){Invoke((Action)(()=>{armed=true;readyHeartbeat=DateTime.MinValue;startPending=false;if(meter==null){meter=new Meter();var area=Screen.FromPoint(Cursor.Position).WorkingArea;meter.Location=new Point(area.Right-104,area.Top+44);meter.Show();}}));}
             if(action=="end"){Invoke((Action)(()=>{armed=false;requested=false;if(meter!=null){meter.Close();meter=null;}if(editor!=null)editor.Close();result=null;}));}
+            if(action=="cancel-capture")Invoke((Action)(()=>requested=false));
             if(action=="request")Invoke((Action)Request);
-            if(action=="poll"||action.StartsWith("poll?level=")){Invoke((Action)(()=>{int level;if(meter!=null && int.TryParse(action.Substring(Math.Min(11,action.Length)),out level)){meter.Level=level;meter.Invalidate();}if(result!=null){body=result;type="image/png";}else body=Encoding.ASCII.GetBytes(requested?"capture":editor!=null?"editing":"idle");}));}
+            if(action=="poll"||action.StartsWith("poll?level=")){Invoke((Action)(()=>{int level;if(meter!=null && int.TryParse(action.Substring(Math.Min(11,action.Length)),out level)){meter.Level=level;meter.Invalidate();}if(captureError!=null){body=Encoding.UTF8.GetBytes("error:"+captureError);captureError=null;}else if(result!=null){body=result;type="image/png";}else body=Encoding.ASCII.GetBytes(requested?"capture":editor!=null?(editor.NextFrameRequested?"scroll-frame":"editing"):"idle");}));}
             if(action=="ack")Invoke((Action)(()=>result=null));
-            if(action.StartsWith("frame")&&armed&&requested){
+            if(action.StartsWith("frame")&&armed&&(requested||action=="frame-scroll")){
                 byte[] bytes=new byte[len];int n=0;while(n<len){int read=net.Read(bytes,n,len-n);if(read==0)return;n+=read;}
                 using(var stream=new MemoryStream(bytes))using(var img=Image.FromStream(stream)){
                     var bmp=new Bitmap(img);Invoke((Action)(()=>{
-                        requested=false;var screen=Screen.FromRectangle(target).Bounds;
-                        var bounds=action=="frame-monitor"?screen:Rectangle.Intersect(screen,target);
-                        if(bounds.Width<120||bounds.Height<100)bounds=screen;
+                        if(action=="frame-scroll"){using(bmp){if(editor!=null)editor.AppendFrame(bmp);}return;}if(!armed||!requested||editor!=null){bmp.Dispose();return;}requested=false;var bounds=CaptureBounds(action=="frame-monitor",bmp);
+                        if(bounds.IsEmpty){bmp.Dispose();captureError="共享窗口尺寸或位置已改变，请恢复原窗口后重新截图。";return;}
+                        double scale=Math.Min((double)bounds.Width/bmp.Width,(double)bounds.Height/bmp.Height);
+                        var fit=new Size((int)Math.Round(scale*bmp.Width),(int)Math.Round(scale*bmp.Height));
+                        bounds=new Rectangle(bounds.Left+(bounds.Width-fit.Width)/2,bounds.Top+(bounds.Height-fit.Height)/2,fit.Width,fit.Height);
                         editor=new Editor(bmp,bounds);editor.Saved+=data=>result=data;
                         editor.FormClosed+=(s,e)=>editor=null;editor.Show();editor.Activate();
                     }));
@@ -172,120 +265,3 @@ class Desktop : Form {
     }
 }
 
-class Editor : Form {
-    readonly Bitmap frame;
-    Bitmap ink;
-    readonly Stack<Mark> history=new Stack<Mark>();
-    readonly FlowLayoutPanel bar=new FlowLayoutPanel();
-    readonly ComboBox tool=new ComboBox(),style=new ComboBox(),font=new ComboBox();
-    readonly NumericUpDown width=new NumericUpDown(),size=new NumericUpDown(),eraser=new NumericUpDown();
-    readonly TextBox words=new TextBox();
-    Color color=Color.Red;
-    Rectangle selection; Point anchor; bool selecting=true,drag;
-    Mark current;
-    public event Action<byte[]> Saved;
-    class Mark{public string Tool,Style,Font,Text;public Color Color;public int Width,Size;public List<Point> P=new List<Point>();}
-    public Editor(Bitmap image,Rectangle bounds){
-        frame=image;ink=new Bitmap(image.Width,image.Height);
-        FormBorderStyle=FormBorderStyle.None;StartPosition=FormStartPosition.Manual;Bounds=bounds;TopMost=true;DoubleBuffered=true;KeyPreview=true;Cursor=Cursors.Cross;
-        Font=SystemFonts.MessageBoxFont;
-        bar.FlowDirection=FlowDirection.TopDown;bar.WrapContents=false;bar.AutoSize=true;
-        bar.AutoSizeMode=AutoSizeMode.GrowAndShrink;bar.Padding=new Padding(7);
-        bar.BackColor=Color.FromArgb(35,39,45);bar.ForeColor=Color.White;bar.Cursor=Cursors.Default;
-        bar.Visible=false;Controls.Add(bar);
-        foreach(var row in new[]{tools,settings}){
-            row.MaximumSize=new Size(Math.Max(100,bounds.Width-24),0);
-            row.AutoSize=true;row.AutoSizeMode=AutoSizeMode.GrowAndShrink;row.Margin=Padding.Empty;
-            bar.Controls.Add(row);
-        }
-        string[] names={"涂画","箭头","矩形","圆形／椭圆","打点","文字","橡皮擦"};
-        string[] icons={"✎","↗","▭","○","●","T","清擦"};
-        tool.Items.AddRange(names);
-        for(int i=0;i<names.Length;i++){
-            string name=names[i];
-            var button=ButtonFor(tools,icons[i],name,()=>{tool.SelectedItem=name;RefreshSettings();});
-            button.Font=new Font("Segoe UI Symbol",i==6?10:15); buttons.Add(name,button);
-        }
-        ButtonFor(tools,"↶","撤销",()=>{if(history.Count>0){history.Pop();Rebuild();Invalidate();}});
-        ButtonFor(tools,"⇅","移到另一侧",()=>{bottom=!bottom;PlaceBar();});
-        ButtonFor(tools,"×","取消截图",Close);
-        var save=ButtonFor(tools,"保存截图","保存截图",SaveImage);save.Width=78;save.BackColor=Color.FromArgb(45,108,170);
-        style.Items.AddRange(new[]{"实线","虚线","点线"});style.SelectedIndex=0;style.Width=72;
-        foreach(var f in FontFamily.Families)font.Items.Add(f.Name);
-        font.SelectedItem="Microsoft YaHei";if(font.SelectedIndex<0)font.SelectedIndex=0;font.Width=140;
-        foreach(var combo in new[]{font,style})combo.DropDownStyle=ComboBoxStyle.DropDownList;
-        Configure(width,4,80);Configure(eraser,32,300);Configure(size,32,200);
-        words.Width=150;words.AccessibleName="标注文字";
-        tool.SelectedIndex=0;RefreshSettings();
-        FormClosed+=(s,e)=>{tips.Dispose();frame.Dispose();ink.Dispose();};
-    }
-    readonly FlowLayoutPanel tools=new FlowLayoutPanel(),settings=new FlowLayoutPanel();
-    readonly ToolTip tips=new ToolTip();
-    readonly Dictionary<string,Button> buttons=new Dictionary<string,Button>();
-    bool bottom;
-    Button ButtonFor(FlowLayoutPanel row,string caption,string title,Action action){
-        var b=new Button{Text=caption,AccessibleName=title,FlatStyle=FlatStyle.Flat,BackColor=Color.FromArgb(49,54,61),ForeColor=Color.White,Size=new Size(39,34),Margin=new Padding(2),Cursor=Cursors.Hand};
-        b.FlatAppearance.BorderSize=0;b.Click+=(s,e)=>action();tips.SetToolTip(b,title);row.Controls.Add(b);return b;
-    }
-    void Configure(NumericUpDown c,int value,int max){c.Minimum=1;c.Maximum=max;c.Value=value;c.Width=52;}
-    void Field(string title,Control c){
-        settings.Controls.Add(new Label{Text=title,AutoSize=true,Margin=new Padding(6,8,2,2)});
-        c.Margin=new Padding(2,5,4,2);settings.Controls.Add(c);
-    }
-    void RefreshSettings(){
-        settings.SuspendLayout();
-        foreach(Control c in new List<Control>(ToControls(settings))){settings.Controls.Remove(c);if(c is Label||c is Button)c.Dispose();}
-        string name=tool.Text;
-        foreach(var item in buttons)item.Value.BackColor=item.Key==name?Color.FromArgb(45,108,170):Color.FromArgb(49,54,61);
-        if(name=="橡皮擦")Field("橡皮直径",eraser);
-        else{
-            var swatch=ButtonFor(settings,"●","选择标注颜色",()=>{using(var d=new ColorDialog{Color=color,FullOpen=true})if(d.ShowDialog(this)==DialogResult.OK){color=d.Color;RefreshSettings();}});
-            swatch.ForeColor=color;
-            if(name=="文字"){Field("字体",font);Field("字号",size);Field("内容",words);}
-            else{Field(name=="打点"?"点径":"线宽",width);if(name!="打点")Field("线型",style);}
-        }
-        settings.ResumeLayout(true);PlaceBar();
-    }
-    static Control[] ToControls(Control c){var list=new Control[c.Controls.Count];c.Controls.CopyTo(list,0);return list;}
-    void PlaceBar(){bar.PerformLayout();bar.Left=Math.Max(0,(ClientSize.Width-bar.Width)/2);bar.Top=bottom?Math.Max(0,ClientSize.Height-bar.Height-12):12;}
-    Point Pixel(Point p){return new Point(Math.Max(0,Math.Min(frame.Width-1,(int)((long)p.X*frame.Width/ClientSize.Width))),Math.Max(0,Math.Min(frame.Height-1,(int)((long)p.Y*frame.Height/ClientSize.Height))));}
-    static Rectangle Box(Point a,Point b){return Rectangle.FromLTRB(Math.Min(a.X,b.X),Math.Min(a.Y,b.Y),Math.Max(a.X,b.X)+1,Math.Max(a.Y,b.Y)+1);}
-    protected override void OnMouseDown(MouseEventArgs e){
-        if(e.Button!=MouseButtons.Left)return;Point p=Pixel(e.Location);if(!selecting&&!selection.Contains(p))return;
-        if(!selecting&&tool.Text=="文字"&&words.Text.Trim().Length==0){words.Focus();return;}
-        drag=true;Capture=true;anchor=p;
-        if(selecting)selection=Box(p,p);else{current=new Mark{Tool=tool.Text,Style=style.Text,Font=font.Text,Text=words.Text,Color=color,Width=(int)(tool.Text=="橡皮擦"?eraser.Value:width.Value),Size=(int)size.Value};current.P.Add(p);}Invalidate();
-    }
-    protected override void OnMouseMove(MouseEventArgs e){if(!drag)return;Point p=Pixel(e.Location);if(selecting)selection=Box(anchor,p);else current.P.Add(p);Invalidate();}
-    protected override void OnMouseUp(MouseEventArgs e){if(!drag)return;OnMouseMove(e);drag=false;Capture=false;
-        if(selecting){if(selection.Width<4||selection.Height<4)selection=new Rectangle(Point.Empty,frame.Size);selecting=false;bottom=selection.Top*ClientSize.Height/frame.Height<ClientSize.Height/2;bar.Visible=true;PlaceBar();}
-        else{history.Push(current);using(var g=Graphics.FromImage(ink))PaintMark(g,current);current=null;}Invalidate();}
-    void PaintMark(Graphics g,Mark m){
-        Point a=m.P[0],b=m.P[m.P.Count-1];Rectangle r=Box(a,b);
-        g.SmoothingMode=SmoothingMode.AntiAlias;g.CompositingMode=m.Tool=="橡皮擦"?CompositingMode.SourceCopy:CompositingMode.SourceOver;
-        using(var pen=new Pen(m.Tool=="橡皮擦"?Color.Transparent:m.Color,m.Width))
-        using(var brush=new SolidBrush(pen.Color)){
-            pen.StartCap=pen.EndCap=LineCap.Round;pen.LineJoin=LineJoin.Round;
-            if(m.Tool!="橡皮擦")pen.DashStyle=m.Style=="虚线"?DashStyle.Dash:m.Style=="点线"?DashStyle.Dot:DashStyle.Solid;
-            if(m.Tool=="矩形")g.DrawRectangle(pen,r);
-            else if(m.Tool=="圆形／椭圆")g.DrawEllipse(pen,r);
-            else if(m.Tool=="文字"){using(var f=new Font(m.Font,m.Size,GraphicsUnit.Pixel))g.DrawString(m.Text,f,brush,a);}
-            else if(m.Tool=="箭头"){pen.EndCap=LineCap.ArrowAnchor;g.DrawLine(pen,a,b);}
-            else if(m.Tool=="打点"||m.P.Count==1||a==b&&m.P.Count==2)g.FillEllipse(brush,a.X-m.Width/2f,a.Y-m.Width/2f,m.Width,m.Width);
-            else g.DrawLines(pen,m.P.ToArray());
-        }
-    }
-    void Rebuild(){using(var g=Graphics.FromImage(ink)){g.Clear(Color.Transparent);var marks=history.ToArray();for(int i=marks.Length-1;i>=0;i--)PaintMark(g,marks[i]);}}
-    protected override void OnPaint(PaintEventArgs e){
-        var g=e.Graphics;g.ScaleTransform((float)ClientSize.Width/frame.Width,(float)ClientSize.Height/frame.Height);g.DrawImageUnscaled(frame,0,0);
-        if(current==null)g.DrawImageUnscaled(ink,0,0);else using(var tmp=(Bitmap)ink.Clone()){using(var layer=Graphics.FromImage(tmp))PaintMark(layer,current);g.DrawImageUnscaled(tmp,0,0);}
-        Rectangle border=selection.IsEmpty?new Rectangle(1,1,frame.Width-3,frame.Height-3):selection;
-        if(!selection.IsEmpty){using(var shade=new Region(new Rectangle(Point.Empty,frame.Size)))using(var dim=new SolidBrush(Color.FromArgb(92,12,18,25))){shade.Exclude(selection);g.FillRegion(dim,shade);}} using(var p=new Pen(Color.FromArgb(85,174,255),2))g.DrawRectangle(p,border);
-        if(selecting){g.ResetTransform();TextRenderer.DrawText(g,"截图模式　拖动框选，单击选全图，Esc 取消",SystemFonts.MessageBoxFont,new Point(12,12),Color.White,Color.FromArgb(35,39,45));}
-    }
-    void SaveImage(){using(var outBmp=frame.Clone(selection,PixelFormat.Format32bppArgb)){
-        using(var g=Graphics.FromImage(outBmp))g.DrawImageUnscaled(ink,-selection.X,-selection.Y);
-        using(var ms=new MemoryStream()){outBmp.Save(ms,ImageFormat.Png);if(Saved!=null)Saved(ms.ToArray());}
-    }Close();}
-    protected override bool ProcessCmdKey(ref Message msg,Keys key){if(key==Keys.Escape&&!words.Focused){Close();return true;}return base.ProcessCmdKey(ref msg,key);}
-}
