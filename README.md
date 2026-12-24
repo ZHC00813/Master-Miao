@@ -1,8 +1,8 @@
-当前安装版本：**[1.6.4 — 人在回路](releases/v1.6.4/README.md)**。
+当前安装版本：**[1.6.10 — 原分辨率截图与本地试录](releases/v1.6.10/README.md)**。
 
 # 喵师傅 Master Miao
 
-**[下载最新 Windows x64 安装程序](https://github.com/ZHC00813/Master-Miao/releases/tag/v1.6.4)**
+**[下载最新 Windows x64 安装程序](https://github.com/ZHC00813/Master-Miao/releases/tag/v1.6.10)**
 
 [阅读 1.4.1 中文功能说明](releases/v1.4.1/喵师傅-1.4.1-功能说明.txt)。实体列表支持右键反选、隐藏、行高亮和多行备注。
 

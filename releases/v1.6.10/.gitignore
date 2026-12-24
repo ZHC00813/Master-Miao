@@ -1,0 +1,5 @@
+/app/*
+!/app/开始示教.html
+!/app/jszip.min.js
+!/app/THIRD_PARTY_NOTICE.md
+/release/
